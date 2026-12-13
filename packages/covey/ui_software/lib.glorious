@@ -1,0 +1,9 @@
+// Covey UI Software Rasterizer Backend (`covey_ui_software`):
+// Pure-Glorious ARGB8888 SIMD SDF + signed-area winding scanline rasterizer.
+
+pub mod raster;
+
+pub use raster::{Canvas, ClipGuard, Span, ScanRaster, CachedGlyph, GlyphCache, PaintStats,
+    pack_argb, blend_argb, draw_builtin_text, draw_ttf_text, paint_cmds_full, paint_cmds_damaged,
+    paint_vector_scene, write_ppm};
+pub use covey_ui::font::{TtfFont, Pt, decode_utf8_at};

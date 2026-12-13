@@ -8,6 +8,7 @@ description = "Nexus 3D flatscreen Desktop (Wayland/Vulkan) and Web (WASM + WebG
 covey_math = { path = "../../covey/math" }
 covey_window = { path = "../../covey/window" }
 covey_ui = { path = "../../covey/ui" }
+covey_ui_software = { path = "../../covey/ui_software" }
 nexus_vrm = { path = "../vrm" }
 nexus_physics = { path = "../physics" }
 nexus_render = { path = "../render" }

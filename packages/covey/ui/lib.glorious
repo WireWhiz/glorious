@@ -1,5 +1,9 @@
-// Covey UI package root: re-exports layout, retained ECS UI, and ARGB8888 rasterizer.
+// Covey UI package root: backend-agnostic layout, retained ECS widgets,
+// TrueType/bitmap font outlines, winding-rule vector scene IR, and reference
+// polygon/triangle tessellator (software rasterizer lives in `covey_ui_software`).
 
 pub mod layout;
 pub mod ui;
-pub mod raster;
+pub mod font;
+pub mod vector;
+pub mod tessellate;

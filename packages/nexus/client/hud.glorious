@@ -1,10 +1,10 @@
 // Crisp zero-`unsafe` HUD overlay rendered onto `nexus_render::RenderTarget` using
-// `covey_ui::raster` (`Canvas`, SDF rounded panels, built-in bitmap font) — shared by both
+// `covey_ui_software::raster` (`Canvas`, SDF rounded panels, built-in bitmap font) — shared by both
 // Desktop (Wayland) and Web (WASM) clients!
 
 use std::vec::{Vec};
 use covey_ui::layout::{Rect, Color, CornerRadius, BorderWidth};
-use covey_ui::raster::{Canvas, draw_builtin_text};
+use covey_ui_software::raster::{Canvas, draw_builtin_text};
 use nexus_render::{RenderTarget};
 
 pub struct HudTelemetry {
