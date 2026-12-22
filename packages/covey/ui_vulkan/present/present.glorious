@@ -191,6 +191,11 @@ pub struct VulkanWin32Presenter {
     slug_vbo_mem: DeviceMemory,
     slug_ibo: Buffer,
     slug_ibo_mem: DeviceMemory,
+    slug_max_glyphs: usize,
+    slug_max_bands: usize,
+    slug_max_curves: usize,
+    slug_max_vertices: usize,
+    slug_max_indices: usize,
     slug_cache_version: u64
 }
 impl Use<[1, 1]> for VulkanWin32Presenter {}
@@ -201,6 +206,12 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
 
 fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
     if(v < lo) { lo } else if(v > hi) { hi } else { v }
+}
+
+fn next_grow_cap(cur: usize, need: usize) -> usize {
+    let mut c = if(cur > 0usize) { cur } else { 1024usize };
+    while({ c < need }) { c = c * 2usize };
+    c
 }
 
 fn rect_to_scissor(r: Rect, fb_w: u32, fb_h: u32) -> Rect2D {
@@ -1439,6 +1450,11 @@ impl VulkanWin32Presenter {
             slug_vbo_mem: DeviceMemory::null(),
             slug_ibo: Buffer::null(),
             slug_ibo_mem: DeviceMemory::null(),
+            slug_max_glyphs: 4096usize,
+            slug_max_bands: 65536usize,
+            slug_max_curves: 131072usize,
+            slug_max_vertices: 32768usize,
+            slug_max_indices: 49152usize,
             slug_cache_version: 0u64
         };
 
@@ -1545,18 +1561,119 @@ impl VulkanWin32Presenter {
         Ok(())
     }
 
+    fn rebind_slug_ssbos(self: &Self) {
+        let mut bi0 = DescriptorBufferInfo::zeroed(); bi0.buffer = self.slug_glyph_buf; bi0.offset = 0u64; bi0.range = (self.slug_max_glyphs * 32usize) as DeviceSize;
+        let mut bi1 = DescriptorBufferInfo::zeroed(); bi1.buffer = self.slug_band_buf; bi1.offset = 0u64; bi1.range = (self.slug_max_bands * 8usize) as DeviceSize;
+        let mut bi2 = DescriptorBufferInfo::zeroed(); bi2.buffer = self.slug_curve_buf; bi2.offset = 0u64; bi2.range = (self.slug_max_curves * 32usize) as DeviceSize;
+        let a0: [DescriptorBufferInfo; 1] = [bi0];
+        let a1: [DescriptorBufferInfo; 1] = [bi1];
+        let a2: [DescriptorBufferInfo; 1] = [bi2];
+
+        let mut w0 = WriteDescriptorSet::new().with_buffer_info(&a0);
+        w0.dst_set = self.slug_set; w0.dst_binding = 0u32; w0.descriptor_type = DescriptorType::STORAGE_BUFFER;
+        let mut w1 = WriteDescriptorSet::new().with_buffer_info(&a1);
+        w1.dst_set = self.slug_set; w1.dst_binding = 1u32; w1.descriptor_type = DescriptorType::STORAGE_BUFFER;
+        let mut w2 = WriteDescriptorSet::new().with_buffer_info(&a2);
+        w2.dst_set = self.slug_set; w2.dst_binding = 2u32; w2.descriptor_type = DescriptorType::STORAGE_BUFFER;
+        let writes: [WriteDescriptorSet; 3] = [w0, w1, w2];
+        self.device.update_descriptor_sets(&writes);
+    }
+
+    fn ensure_ui_buffers(self: &mut Self, need_verts: usize, need_idxs: usize) -> Result<(), VkResult> {
+        if(need_verts > self.max_vertices) {
+            let ncap = next_grow_cap(self.max_vertices, need_verts);
+            let (nb, nm) = vk_try(create_host_buffer(
+                &self.device, &self.mem_props, (ncap * 16usize) as DeviceSize, BufferUsageFlags::VERTEX_BUFFER
+            ), @ensure_ui_buffers);
+            let old_b = replace(&mut self.vbo, nb);
+            let old_m = replace(&mut self.vbo_mem, nm);
+            self.device.destroy_buffer(old_b);
+            self.device.free_memory(old_m);
+            self.max_vertices = ncap;
+        };
+        if(need_idxs > self.max_indices) {
+            let ncap = next_grow_cap(self.max_indices, need_idxs);
+            let (nb, nm) = vk_try(create_host_buffer(
+                &self.device, &self.mem_props, (ncap * 4usize) as DeviceSize, BufferUsageFlags::INDEX_BUFFER
+            ), @ensure_ui_buffers);
+            let old_b = replace(&mut self.ibo, nb);
+            let old_m = replace(&mut self.ibo_mem, nm);
+            self.device.destroy_buffer(old_b);
+            self.device.free_memory(old_m);
+            self.max_indices = ncap;
+        };
+        Ok(())
+    }
+
+    fn ensure_slug_frame_buffers(self: &mut Self, need_verts: usize, need_idxs: usize) -> Result<(), VkResult> {
+        let dt = *self.device.raw_table();
+        let raw_dev = self.device.raw();
+        if(need_verts > self.slug_max_vertices) {
+            let ncap = next_grow_cap(self.slug_max_vertices, need_verts);
+            let (nb, nm) = vk_try(create_host_buffer_raw(
+                &self.device, &self.mem_props, (ncap * 32usize) as DeviceSize, BufferUsageFlags::VERTEX_BUFFER
+            ), @ensure_slug_frame_buffers);
+            if(not(self.slug_vbo.is_null())) { unsafe { dt.destroy_buffer(raw_dev, self.slug_vbo, 0usize) } };
+            if(not(self.slug_vbo_mem.is_null())) { unsafe { dt.free_memory(raw_dev, self.slug_vbo_mem, 0usize) } };
+            self.slug_vbo = nb;
+            self.slug_vbo_mem = nm;
+            self.slug_max_vertices = ncap;
+        };
+        if(need_idxs > self.slug_max_indices) {
+            let ncap = next_grow_cap(self.slug_max_indices, need_idxs);
+            let (nb, nm) = vk_try(create_host_buffer_raw(
+                &self.device, &self.mem_props, (ncap * 4usize) as DeviceSize, BufferUsageFlags::INDEX_BUFFER
+            ), @ensure_slug_frame_buffers);
+            if(not(self.slug_ibo.is_null())) { unsafe { dt.destroy_buffer(raw_dev, self.slug_ibo, 0usize) } };
+            if(not(self.slug_ibo_mem.is_null())) { unsafe { dt.free_memory(raw_dev, self.slug_ibo_mem, 0usize) } };
+            self.slug_ibo = nb;
+            self.slug_ibo_mem = nm;
+            self.slug_max_indices = ncap;
+        };
+        Ok(())
+    }
+
     /// Uploads static Slug glyph/band/curve SSBOs ONLY when `cache.version` changed.
+    /// Dynamically grows any SSBO on demand if the font cache exceeds current capacity.
     pub fn upload_slug_cache(self: &mut Self, cache: &mut SlugFontCache) -> Result<(), VkResult> {
         if(self.slug_pipeline.is_null() or { cache.version == self.slug_cache_version }) {
             return(Ok(()), @upload_slug_cache)
         };
-        if(cache.glyphs.len() <= 4096usize and { cache.bands.len() <= 65536usize } and { cache.curves.len() <= 131072usize }) {
-            discard(vk_try(upload_raw_mem(&self.device, self.slug_glyph_mem, cache.glyphs.as_slice()), @upload_slug_cache));
-            discard(vk_try(upload_raw_mem(&self.device, self.slug_band_mem, cache.bands.as_slice()), @upload_slug_cache));
-            discard(vk_try(upload_raw_mem(&self.device, self.slug_curve_mem, cache.curves.as_slice()), @upload_slug_cache));
-            self.slug_cache_version = cache.version;
-            cache.dirty = false
+        let need_g = cache.glyphs.len() > self.slug_max_glyphs;
+        let need_b = cache.bands.len() > self.slug_max_bands;
+        let need_c = cache.curves.len() > self.slug_max_curves;
+        if(need_g or { need_b } or { need_c }) {
+            discard(self.device.wait_idle());
+            let dt = *self.device.raw_table();
+            let raw_dev = self.device.raw();
+            if(need_g) {
+                let ncap = next_grow_cap(self.slug_max_glyphs, cache.glyphs.len());
+                let (nb, nm) = vk_try(create_host_buffer_raw(&self.device, &self.mem_props, (ncap * 32usize) as DeviceSize, BufferUsageFlags::STORAGE_BUFFER), @upload_slug_cache);
+                if(not(self.slug_glyph_buf.is_null())) { unsafe { dt.destroy_buffer(raw_dev, self.slug_glyph_buf, 0usize) } };
+                if(not(self.slug_glyph_mem.is_null())) { unsafe { dt.free_memory(raw_dev, self.slug_glyph_mem, 0usize) } };
+                self.slug_glyph_buf = nb; self.slug_glyph_mem = nm; self.slug_max_glyphs = ncap;
+            };
+            if(need_b) {
+                let ncap = next_grow_cap(self.slug_max_bands, cache.bands.len());
+                let (nb, nm) = vk_try(create_host_buffer_raw(&self.device, &self.mem_props, (ncap * 8usize) as DeviceSize, BufferUsageFlags::STORAGE_BUFFER), @upload_slug_cache);
+                if(not(self.slug_band_buf.is_null())) { unsafe { dt.destroy_buffer(raw_dev, self.slug_band_buf, 0usize) } };
+                if(not(self.slug_band_mem.is_null())) { unsafe { dt.free_memory(raw_dev, self.slug_band_mem, 0usize) } };
+                self.slug_band_buf = nb; self.slug_band_mem = nm; self.slug_max_bands = ncap;
+            };
+            if(need_c) {
+                let ncap = next_grow_cap(self.slug_max_curves, cache.curves.len());
+                let (nb, nm) = vk_try(create_host_buffer_raw(&self.device, &self.mem_props, (ncap * 32usize) as DeviceSize, BufferUsageFlags::STORAGE_BUFFER), @upload_slug_cache);
+                if(not(self.slug_curve_buf.is_null())) { unsafe { dt.destroy_buffer(raw_dev, self.slug_curve_buf, 0usize) } };
+                if(not(self.slug_curve_mem.is_null())) { unsafe { dt.free_memory(raw_dev, self.slug_curve_mem, 0usize) } };
+                self.slug_curve_buf = nb; self.slug_curve_mem = nm; self.slug_max_curves = ncap;
+            };
+            self.rebind_slug_ssbos();
         };
+        discard(vk_try(upload_raw_mem(&self.device, self.slug_glyph_mem, cache.glyphs.as_slice()), @upload_slug_cache));
+        discard(vk_try(upload_raw_mem(&self.device, self.slug_band_mem, cache.bands.as_slice()), @upload_slug_cache));
+        discard(vk_try(upload_raw_mem(&self.device, self.slug_curve_mem, cache.curves.as_slice()), @upload_slug_cache));
+        self.slug_cache_version = cache.version;
+        cache.dirty = false;
         Ok(())
     }
 
@@ -1987,6 +2104,10 @@ impl VulkanWin32Presenter {
         let trans_base_idx = all_indices.len() as u32;
         for(0..frame.translucent_indices.len()) { i => Vec::push(&mut all_indices, frame.translucent_indices[i]) };
 
+        // Dynamically grow UI VBO/IBO if this frame exceeds current capacity (GPU fence already signaled!)
+        if(frame.vertices.len() > self.max_vertices or { all_indices.len() > self.max_indices }) {
+            discard(vk_try(self.ensure_ui_buffers(frame.vertices.len(), all_indices.len()), @present_prepared_with_slug))
+        };
         if(frame.vertices.len() > 0usize and { frame.vertices.len() <= self.max_vertices }) {
             discard(vk_try(upload_to_memory(&self.device, &mut self.vbo_mem, 0u64, frame.vertices.as_slice()), @present_prepared_with_slug))
         };
@@ -1994,11 +2115,16 @@ impl VulkanWin32Presenter {
             discard(vk_try(upload_to_memory(&self.device, &mut self.ibo_mem, 0u64, all_indices.as_slice()), @present_prepared_with_slug))
         };
 
-        // Upload per-frame Slug text quads (just 4 verts / 6 indices per character!)
+        // Dynamically grow per-frame Slug text VBO/IBO on demand!
+        if(not(self.slug_pipeline.is_null()) and { slug.vertices.len() > 0usize }) {
+            if(slug.vertices.len() > self.slug_max_vertices or { slug.indices.len() > self.slug_max_indices }) {
+                discard(vk_try(self.ensure_slug_frame_buffers(slug.vertices.len(), slug.indices.len()), @present_prepared_with_slug))
+            };
+        };
         let can_draw_slug = not(self.slug_pipeline.is_null())
             and { slug.vertices.len() > 0usize }
-            and { slug.vertices.len() <= 32768usize }
-            and { slug.indices.len() <= 49152usize };
+            and { slug.vertices.len() <= self.slug_max_vertices }
+            and { slug.indices.len() <= self.slug_max_indices };
         if(can_draw_slug) {
             discard(vk_try(upload_raw_mem(&self.device, self.slug_vbo_mem, slug.vertices.as_slice()), @present_prepared_with_slug));
             discard(vk_try(upload_raw_mem(&self.device, self.slug_ibo_mem, slug.indices.as_slice()), @present_prepared_with_slug))
@@ -2390,6 +2516,11 @@ impl VulkanWin32Presenter {
             slug_vbo_mem,
             slug_ibo,
             slug_ibo_mem,
+            slug_max_glyphs: _,
+            slug_max_bands: _,
+            slug_max_curves: _,
+            slug_max_vertices: _,
+            slug_max_indices: _,
             slug_cache_version: _
         } = self;
         discard(device.wait_idle());

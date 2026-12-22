@@ -792,12 +792,32 @@ impl VulkanUiRenderer {
         target: &mut OffscreenTarget,
         frame: &PreparedFrame
     ) -> Result<Vec<u8>, VkResult> {
-        let total_indices = frame.opaque_indices.len() + frame.translucent_indices.len();
-        if(frame.vertices.len() > self.max_vertices or { total_indices > self.max_indices }) {
-            return(Err(VkResult::ERROR_OUT_OF_HOST_MEMORY), @render_prepared_offscreen)
+        // 1. Dynamically grow VBO/IBO if this frame exceeds current capacity, then upload!
+        let total_idxs = frame.opaque_indices.len() + frame.translucent_indices.len();
+        if(frame.vertices.len() > self.max_vertices) {
+            let mut ncap = if(self.max_vertices > 0usize) { self.max_vertices } else { 4096usize };
+            while({ ncap < frame.vertices.len() }) { ncap = ncap * 2usize };
+            let (nb, nm) = vk_try(create_host_buffer(
+                &self.device, &self.mem_props, (ncap * 16usize) as DeviceSize, BufferUsageFlags::VERTEX_BUFFER
+            ), @render_prepared_offscreen);
+            let old_b = replace(&mut self.vbo, nb);
+            let old_m = replace(&mut self.vbo_mem, nm);
+            self.device.destroy_buffer(old_b);
+            self.device.free_memory(old_m);
+            self.max_vertices = ncap;
         };
-
-        // 1. Upload vertices + concatenated [opaque_indices | translucent_indices]
+        if(total_idxs > self.max_indices) {
+            let mut ncap = if(self.max_indices > 0usize) { self.max_indices } else { 12288usize };
+            while({ ncap < total_idxs }) { ncap = ncap * 2usize };
+            let (nb, nm) = vk_try(create_host_buffer(
+                &self.device, &self.mem_props, (ncap * 4usize) as DeviceSize, BufferUsageFlags::INDEX_BUFFER
+            ), @render_prepared_offscreen);
+            let old_b = replace(&mut self.ibo, nb);
+            let old_m = replace(&mut self.ibo_mem, nm);
+            self.device.destroy_buffer(old_b);
+            self.device.free_memory(old_m);
+            self.max_indices = ncap;
+        };
         discard(vk_try(upload_to_memory(&self.device, &mut self.vbo_mem, 0u64, frame.vertices.as_slice()), @render_prepared_offscreen));
         let trans_base_idx = frame.opaque_indices.len() as u32;
         if(frame.opaque_indices.len() > 0usize) {
