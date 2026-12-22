@@ -1471,6 +1471,13 @@ impl VulkanWin32Presenter {
     pub fn has_external_memory(self: &Self) -> Bool { self.has_ext_mem_win32 }
     pub fn swapchain_extent(self: &Self) -> (u32, u32) { (self.sc_width, self.sc_height) }
     pub fn swapchain_dirty(self: &Self) -> Bool { self.sc_dirty }
+    pub fn raw_device(self: &Self) -> vulkan::raw::Device { self.device.raw() }
+    pub fn raw_render_pass(self: &Self) -> vulkan::raw::RenderPass { self.render_pass.raw() }
+    pub fn msaa_samples(self: &Self) -> SampleCountFlags { self.msaa_samples }
+    pub fn mem_props(self: &Self) -> PhysicalDeviceMemoryProperties { self.mem_props }
+    pub fn raw_instance(self: &Self) -> vulkan::raw::Instance { self.instance.raw() }
+    pub fn raw_physical_device(self: &Self) -> PhysicalDevice { self.physical_device }
+    pub fn wait_idle(self: &Self) { discard(self.device.wait_idle()) }
 
     fn init_slug_resources(self: &mut Self) -> Result<(), VkResult> {
         let dt = *self.device.raw_table();
@@ -2048,6 +2055,8 @@ impl VulkanWin32Presenter {
         self.present_prepared_with_slug(frame, &empty_slug, preview)
     }
 
+fn noop_gpu_hook(_cmd: CommandBuffer, _ctx: usize) {}
+
     /// Presents a `PreparedFrame` + Slug GPU quadratic-Bezier `SlugFrame` + optional zero-copy preview quad.
     pub fn present_prepared_with_slug(
         self: &mut Self,
@@ -2055,11 +2064,27 @@ impl VulkanWin32Presenter {
         slug: &SlugFrame,
         preview: PreviewQuad
     ) -> Result<(), VkResult> {
+        self.present_prepared_with_slug_and_hooks(frame, slug, preview, VulkanWin32Presenter::noop_gpu_hook, 0usize, VulkanWin32Presenter::noop_gpu_hook, 0usize)
+    }
+
+    /// Presents with optional GPU hooks (`fn(cmd: CommandBuffer, ctx: usize)`):
+    /// - `pre_cb` runs BEFORE `vkCmdBeginRenderPass` (ideal for Vulkan compute physics + async picking + barriers).
+    /// - `canvas_cb` runs INSIDE `vkCmdBeginRenderPass` BEFORE Covey UI chrome & Slug text (ideal for instanced GPU canvas).
+    pub fn present_prepared_with_slug_and_hooks(
+        self: &mut Self,
+        frame: &PreparedFrame,
+        slug: &SlugFrame,
+        preview: PreviewQuad,
+        pre_cb: fn(CommandBuffer, usize) -> (),
+        pre_ctx: usize,
+        canvas_cb: fn(CommandBuffer, usize) -> (),
+        canvas_ctx: usize
+    ) -> Result<(), VkResult> {
         if(self.swapchain.is_null() or { self.sc_width == 0u32 } or { self.sc_height == 0u32 }) {
-            return(Ok(()), @present_prepared_with_slug)
+            return(Ok(()), @present_prepared_with_slug_and_hooks)
         };
 
-        discard(vk_try(self.device.wait_for_fence(&self.in_flight, 5000000000u64), @present_prepared_with_slug));
+        discard(vk_try(self.device.wait_for_fence(&self.in_flight, 5000000000u64), @present_prepared_with_slug_and_hooks));
 
         let mut img_idx = 0u32;
         let acq = unsafe {
@@ -2076,14 +2101,14 @@ impl VulkanWin32Presenter {
             Ok(_) => false,
             Err(e) =>
                 if(e == VkResult::ERROR_OUT_OF_DATE_KHR) { true }
-                else { return(Err(e), @present_prepared_with_slug) }
+                else { return(Err(e), @present_prepared_with_slug_and_hooks) }
         };
         if(need_recreate_pre) {
             let w = self.sc_width;
             let h = self.sc_height;
-            discard(vk_try(self.rebuild_swapchain(w, h), @present_prepared_with_slug));
+            discard(vk_try(self.rebuild_swapchain(w, h), @present_prepared_with_slug_and_hooks));
             if(self.swapchain.is_null() or { self.sc_width == 0u32 } or { self.sc_height == 0u32 }) {
-                return(Ok(()), @present_prepared_with_slug)
+                return(Ok(()), @present_prepared_with_slug_and_hooks)
             };
             let acq2 = unsafe {
                 self.device.raw_table().acquire_next_image_khr(
@@ -2095,7 +2120,7 @@ impl VulkanWin32Presenter {
                     mut_addr(&mut img_idx)
                 )
             };
-            acq2 else { _ => return(Ok(()), @present_prepared_with_slug) }
+            acq2 else { _ => return(Ok(()), @present_prepared_with_slug_and_hooks) }
         };
 
         // Upload vertices & combined indices (opaque first, translucent second)
@@ -2106,19 +2131,19 @@ impl VulkanWin32Presenter {
 
         // Dynamically grow UI VBO/IBO if this frame exceeds current capacity (GPU fence already signaled!)
         if(frame.vertices.len() > self.max_vertices or { all_indices.len() > self.max_indices }) {
-            discard(vk_try(self.ensure_ui_buffers(frame.vertices.len(), all_indices.len()), @present_prepared_with_slug))
+            discard(vk_try(self.ensure_ui_buffers(frame.vertices.len(), all_indices.len()), @present_prepared_with_slug_and_hooks))
         };
         if(frame.vertices.len() > 0usize and { frame.vertices.len() <= self.max_vertices }) {
-            discard(vk_try(upload_to_memory(&self.device, &mut self.vbo_mem, 0u64, frame.vertices.as_slice()), @present_prepared_with_slug))
+            discard(vk_try(upload_to_memory(&self.device, &mut self.vbo_mem, 0u64, frame.vertices.as_slice()), @present_prepared_with_slug_and_hooks))
         };
         if(all_indices.len() > 0usize and { all_indices.len() <= self.max_indices }) {
-            discard(vk_try(upload_to_memory(&self.device, &mut self.ibo_mem, 0u64, all_indices.as_slice()), @present_prepared_with_slug))
+            discard(vk_try(upload_to_memory(&self.device, &mut self.ibo_mem, 0u64, all_indices.as_slice()), @present_prepared_with_slug_and_hooks))
         };
 
         // Dynamically grow per-frame Slug text VBO/IBO on demand!
         if(not(self.slug_pipeline.is_null()) and { slug.vertices.len() > 0usize }) {
             if(slug.vertices.len() > self.slug_max_vertices or { slug.indices.len() > self.slug_max_indices }) {
-                discard(vk_try(self.ensure_slug_frame_buffers(slug.vertices.len(), slug.indices.len()), @present_prepared_with_slug))
+                discard(vk_try(self.ensure_slug_frame_buffers(slug.vertices.len(), slug.indices.len()), @present_prepared_with_slug_and_hooks))
             };
         };
         let can_draw_slug = not(self.slug_pipeline.is_null())
@@ -2126,8 +2151,8 @@ impl VulkanWin32Presenter {
             and { slug.vertices.len() <= self.slug_max_vertices }
             and { slug.indices.len() <= self.slug_max_indices };
         if(can_draw_slug) {
-            discard(vk_try(upload_raw_mem(&self.device, self.slug_vbo_mem, slug.vertices.as_slice()), @present_prepared_with_slug));
-            discard(vk_try(upload_raw_mem(&self.device, self.slug_ibo_mem, slug.indices.as_slice()), @present_prepared_with_slug))
+            discard(vk_try(upload_raw_mem(&self.device, self.slug_vbo_mem, slug.vertices.as_slice()), @present_prepared_with_slug_and_hooks));
+            discard(vk_try(upload_raw_mem(&self.device, self.slug_ibo_mem, slug.indices.as_slice()), @present_prepared_with_slug_and_hooks))
         };
 
         // Clear color + depth
@@ -2252,9 +2277,17 @@ impl VulkanWin32Presenter {
                             &ext_bars
                         )
                     };
+                    if(pre_ctx != 0usize) {
+                        pre_cb(rec.raw(), pre_ctx)
+                    };
                     with_render_pass(rec, &rp_begin, SubpassContents::INLINE) {
                         rp =>
                             rp.set_viewport(0u32, &vps);
+
+                            // Pass 0: Optional custom GPU canvas (e.g. instanced SDF graph nodes & curved wires)
+                            if(canvas_ctx != 0usize) {
+                                canvas_cb(rp.raw(), canvas_ctx)
+                            };
 
                             // Pass 1: Opaque UI Front-to-Back (Early-Z rejects occluded pixels!)
                             if(can_draw_ui and { frame.opaque_spans.len() > 0usize }) {
@@ -2323,12 +2356,12 @@ impl VulkanWin32Presenter {
                             };
                     }
             },
-            @present_prepared_with_slug
+            @present_prepared_with_slug_and_hooks
         ));
         if(do_ext_barrier) { self.ext_needs_transition = false };
 
         // Submit & present
-        discard(vk_try(self.device.reset_fence(&mut self.in_flight), @present_prepared_with_slug));
+        discard(vk_try(self.device.reset_fence(&mut self.in_flight), @present_prepared_with_slug_and_hooks));
         let wait_sems: [vulkan::raw::Semaphore; 1] = [self.img_avail.raw()];
         let wait_stages: [PipelineStageFlags; 1] = [PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
         let sig_sem = if((img_idx as usize) < self.sc_render_done.len()) {
@@ -2346,7 +2379,7 @@ impl VulkanWin32Presenter {
         submit.p_wait_semaphores = slice_addr(&wait_sems);
         submit.p_wait_dst_stage_mask = slice_addr(&wait_stages);
         let submits: [SubmitInfo; 1] = [submit];
-        discard(vk_try(self.device.queue_submit(&mut self.queue, &submits, self.in_flight.raw()), @present_prepared_with_slug));
+        discard(vk_try(self.device.queue_submit(&mut self.queue, &submits, self.in_flight.raw()), @present_prepared_with_slug_and_hooks));
 
         let scs: [SwapchainKHR; 1] = [self.swapchain];
         let idxs: [u32; 1] = [img_idx];
